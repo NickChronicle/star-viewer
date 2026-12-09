@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Star Tracker">
+<meta name="theme-color" content="#0e1116">
+<meta name="referrer" content="no-referrer">
+<title>Star Tracker</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #0e1116; color: #fff; font: 16px/1.35 -apple-system, system-ui, Roboto, sans-serif; }
+  #map { position: absolute; inset: 0; }
+  #card { position: absolute; left: 12px; right: 12px; bottom: calc(14px + env(safe-area-inset-bottom)); z-index: 1000;
+          background: rgba(20,24,31,.94); border-radius: 18px; padding: 14px 16px; box-shadow: 0 6px 24px rgba(0,0,0,.5); }
+  #who { font-size: 20px; font-weight: 600; }
+  #line { color: #b8c0cc; margin-top: 4px; }
+  #speed { font-size: 34px; font-weight: 700; margin-top: 6px; display: none; }
+  #speed.over { color: #ff6b6b; }
+  #speed small { font-size: 15px; font-weight: 400; color: #b8c0cc; margin-left: 6px; }
+  #alert { position: absolute; left: 12px; right: 12px; top: calc(12px + env(safe-area-inset-top)); z-index: 1001; display: none;
+           border-radius: 16px; padding: 14px 16px; font-size: 17px; }
+  #alert.crash { background: #b71c1c; }
+  #alert.speeding { background: #e65100; }
+  #alert.ok, #alert.test { background: #2e7d32; }
+  #alert button { margin-top: 8px; background: rgba(255,255,255,.2); border: 0; color: #fff; border-radius: 10px; padding: 8px 12px; font-size: 15px; }
+  a.btn { display: inline-block; margin-top: 10px; color: #8ab4ff; text-decoration: none; margin-right: 16px; }
+  #msg { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 30px; z-index: 1002; background: #0e1116; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="alert"><div id="alertText"></div><button onclick="hideAlert()">Got it</button></div>
+<div id="card">
+  <div id="who">Connecting…</div>
+  <div id="speed"></div>
+  <div id="line"></div>
+  <a class="btn" id="gmaps" target="_blank" rel="noopener" style="display:none">Open in Google Maps</a>
+  <a class="btn" id="centre" href="#" onclick="follow=true;showFix(lastFix,true);return false" style="display:none">Centre</a>
+</div>
+<div id="msg"><div>
+  <h2>Star Tracker</h2>
+  <p id="msgText">Open the private link you were sent.</p>
+</div></div>
+<script>
+"use strict";
+// Shows one person's live location from Star (Life Runner). The link's part after # holds the
+// database address, the feed and the key that unlocks it; it never leaves this phone (browsers
+// don't send the part after #). Everything in the database is locked (AES-GCM) with that key.
+const $ = id => document.getElementById(id);
+let cfg = null, key = null, map = null, marker = null, ring = null, lastFix = null, follow = true, lastAlertT = 0;
+
+function b64u(s) { s = s.replace(/-/g, "+").replace(/_/g, "/"); while (s.length % 4) s += "="; const b = atob(s); const a = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) a[i] = b.charCodeAt(i); return a; }
+
+function readCfg() {
+  const h = location.hash.replace(/^#/, "");
+  if (h) { try { const c = JSON.parse(new TextDecoder().decode(b64u(h))); if (c.db && c.f && c.k) { localStorage.setItem("star-tracker", h); return c; } } catch (e) {} }
+  const saved = localStorage.getItem("star-tracker");
+  if (saved) { try { return JSON.parse(new TextDecoder().decode(b64u(saved))); } catch (e) {} }
+  return null;
+}
+
+async function open(d) {
+  const raw = b64u(d);
+  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.slice(0, 12) }, key, raw.slice(12));
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+function ago(t) {
+  const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+  if (s < 60) return s + " s ago"; if (s < 3600) return Math.round(s / 60) + " min ago";
+  if (s < 86400) return Math.round(s / 3600) + " h ago"; return new Date(t).toLocaleString();
+}
+
+function showFix(f, recentre) {
+  if (!f) return;
+  lastFix = f;
+  const ll = [f.la, f.lo];
+  if (!marker) {
+    marker = L.circleMarker(ll, { radius: 10, color: "#fff", weight: 3, fillColor: "#3d8bfd", fillOpacity: 1 }).addTo(map);
+    ring = L.circle(ll, { radius: f.ac || 20, color: "#3d8bfd", weight: 1, fillOpacity: .12 }).addTo(map);
+    map.setView(ll, 15);
+  } else { marker.setLatLng(ll); ring.setLatLng(ll); ring.setRadius(f.ac || 20); if (follow || recentre) map.panTo(ll); }
+  const sp = $("speed");
+  if (typeof f.sp === "number" && f.dr) {
+    sp.style.display = "block";
+    sp.className = (f.li && f.sp > f.li) ? "over" : "";
+    sp.innerHTML = f.sp + " km/h" + (f.li ? "<small>limit " + f.li + "</small>" : "");
+  } else sp.style.display = "none";
+  const stale = Date.now() - f.t > 5 * 60000;
+  $("line").textContent = (stale ? "Last seen " : "Updated ") + ago(f.t) + (f.bt >= 0 ? " · battery " + f.bt + "%" : "") + (f.dr ? " · driving" : "");
+  $("gmaps").href = "https://maps.google.com/?q=" + f.la.toFixed(5) + "," + f.lo.toFixed(5);
+  $("gmaps").style.display = "inline-block"; $("centre").style.display = "inline-block";
+}
+
+function showAlert(a) {
+  if (!a || a.t <= lastAlertT) return;
+  lastAlertT = a.t;
+  if (Date.now() - a.t > 6 * 3600000) return; // old news
+  const box = $("alert");
+  box.className = a.ty; box.style.display = "block";
+  $("alertText").innerHTML = "";
+  const p = document.createElement("div"); p.textContent = a.tx; $("alertText").appendChild(p);
+  if (a.la && a.lo) { const l = document.createElement("a"); l.className = "btn"; l.textContent = "Where it happened"; l.target = "_blank"; l.href = "https://maps.google.com/?q=" + a.la + "," + a.lo; $("alertText").appendChild(l); }
+  if (a.ty === "crash" && navigator.vibrate) navigator.vibrate([800, 400, 800, 400, 800]);
+}
+function hideAlert() { $("alert").style.display = "none"; }
+
+// Live updates from Firebase (EventSource), with a slow refresh as a backup.
+function watch(path, onData) {
+  const url = cfg.db + "/" + path + "/" + cfg.f + ".json";
+  const handle = async v => { try { if (v && v.d) onData(await open(v.d)); } catch (e) { console.log("unlock failed", e); } };
+  const poll = async () => { try { const r = await fetch(url, { cache: "no-store" }); handle(await r.json()); } catch (e) {} };
+  poll();
+  setInterval(poll, 30000);
+  try {
+    const es = new EventSource(url);
+    const on = ev => { try { const m = JSON.parse(ev.data); if (!m) return; if (m.path === "/") handle(m.data); else if (m.path === "/d") handle({ d: m.data }); } catch (e) {} };
+    es.addEventListener("put", on); es.addEventListener("patch", on);
+  } catch (e) { setInterval(poll, 5000); }
+}
+
+async function start() {
+  cfg = readCfg();
+  if (!cfg) { $("msg").style.display = "flex"; return; }
+  try { key = await crypto.subtle.importKey("raw", b64u(cfg.k), "AES-GCM", false, ["decrypt"]); }
+  catch (e) { $("msgText").textContent = "This browser can't unlock the location. Open the link in Safari or Chrome."; $("msg").style.display = "flex"; return; }
+  $("who").textContent = cfg.n || "Star";
+  document.title = (cfg.n || "Star") + " · Star Tracker";
+  map = L.map("map", { zoomControl: false, attributionControl: true }).setView([-31.95, 115.86], 11);
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" }).addTo(map);
+  map.on("dragstart", () => { follow = false; });
+  watch("t", showFix);
+  watch("a", showAlert);
+  setInterval(() => showFix(lastFix, false), 15000);
+}
+start();
+</script>
+</body>
+</html>
